@@ -458,18 +458,39 @@ func main() {
 	})
 
 	url := fmt.Sprintf("http://localhost:%d", uiPort)
-	fmt.Println("Nova Share is running:", url)
-	fmt.Println("This PC:", deviceName, "IP:", localIP())
-	go func() {
-		time.Sleep(600 * time.Millisecond)
+	openUI := func() {
 		switch runtime.GOOS {
 		case "windows":
-			exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+			if err := exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start(); err != nil {
+				exec.Command("cmd", "/c", "start", "", url).Start()
+			}
 		case "darwin":
 			exec.Command("open", url).Start()
 		default:
 			exec.Command("xdg-open", url).Start()
 		}
+	}
+	// If Nova Share is already running, just open its window again
+	// instead of exiting silently (which looked like "not opening").
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", uiPort))
+	if err != nil {
+		openUI()
+		time.Sleep(500 * time.Millisecond)
+		return
+	}
+	fmt.Println("==============================================")
+	fmt.Println("  Nova Share is running")
+	fmt.Println("  Open in your browser:", url)
+	fmt.Println("  This PC:", deviceName, " IP:", localIP())
+	fmt.Println("  Keep this window open while sharing files.")
+	fmt.Println("==============================================")
+	go func() {
+		time.Sleep(600 * time.Millisecond)
+		openUI()
 	}()
-	http.ListenAndServe(fmt.Sprintf("127.0.0.1:%d", uiPort), mux)
+	if err := http.Serve(listener, mux); err != nil {
+		showMessage("Nova Share",
+			"Nova Share could not start: "+err.Error()+
+				"\nTry closing other copies and open it again.")
+	}
 }
