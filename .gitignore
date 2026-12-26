@@ -1,0 +1,6 @@
+tools/
+android/tools
+android/build/
+android/debug.keystore
+*.apk
+*.exe
