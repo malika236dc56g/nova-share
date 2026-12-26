@@ -48,6 +48,8 @@ public class MainActivity extends Activity implements ShareEngine.Listener {
     private final List<Uri> selectedFiles = new ArrayList<>();
     private long transferStart = 0;
     private Uri lastReceivedUri;
+    private TextView hotspotInfo;
+    private android.net.wifi.WifiManager.LocalOnlyHotspotReservation hotspotReservation;
     private final java.util.Map<String, String> receivedUris =
             new java.util.HashMap<>();
 
@@ -317,6 +319,17 @@ public class MainActivity extends Activity implements ShareEngine.Listener {
                 new int[]{Color.parseColor("#4A3AFF"), Color.parseColor("#2EA6FF")});
         openFolder.setOnClickListener(v -> openDownloadsFolder());
         receiveLayout.addView(openFolder);
+        Button hotspot = pillButton("Create Hotspot — No Wi-Fi Needed",
+                new int[]{Color.parseColor("#FF8A3D"), Color.parseColor("#FF4D6D")});
+        hotspot.setOnClickListener(v -> startHotspot());
+        receiveLayout.addView(hotspot);
+        hotspotInfo = label("No Wi-Fi around? Tap Create Hotspot. This phone will "
+                + "make its own network — connect the other phone or PC to it, "
+                + "then search in Nova Share. No internet needed.",
+                13, Color.parseColor("#5A5478"), false);
+        hotspotInfo.setGravity(Gravity.CENTER);
+        hotspotInfo.setPadding(dp(14), dp(12), dp(14), 0);
+        receiveLayout.addView(hotspotInfo);
         TextView saveNote = label("Tap a received file to open it. "
                 + "Files are saved in Downloads/NovaShare",
                 12.5f, Color.parseColor("#7A7396"), false);
@@ -584,6 +597,81 @@ public class MainActivity extends Activity implements ShareEngine.Listener {
         File dir = new File(getExternalFilesDir(null), "NovaShare");
         if (!dir.exists()) dir.mkdirs();
         return new FileOutputStream(new File(dir, name));
+    }
+
+    // Zapya-style: the app creates its own hotspot, so no existing
+    // Wi-Fi network or internet is needed at all.
+    private void startHotspot() {
+        if (Build.VERSION.SDK_INT < 26) {
+            Toast.makeText(this, "Hotspot needs Android 8 or newer",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{
+                    android.Manifest.permission.ACCESS_FINE_LOCATION}, 11);
+            Toast.makeText(this, "Allow location permission, then tap Create Hotspot again",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (hotspotReservation != null) {
+            hotspotReservation.close();
+            hotspotReservation = null;
+            hotspotInfo.setText("Hotspot stopped.");
+            return;
+        }
+        try {
+            android.net.wifi.WifiManager wifi =
+                    (android.net.wifi.WifiManager) getApplicationContext()
+                            .getSystemService(WIFI_SERVICE);
+            hotspotInfo.setText("Creating hotspot...");
+            wifi.startLocalOnlyHotspot(
+                    new android.net.wifi.WifiManager.LocalOnlyHotspotCallback() {
+                        @Override
+                        public void onStarted(
+                                android.net.wifi.WifiManager.LocalOnlyHotspotReservation r) {
+                            hotspotReservation = r;
+                            String ssid = "", pass = "";
+                            try {
+                                if (Build.VERSION.SDK_INT >= 30) {
+                                    android.net.wifi.SoftApConfiguration config =
+                                            r.getSoftApConfiguration();
+                                    ssid = config.getSsid();
+                                    pass = config.getPassphrase();
+                                } else {
+                                    android.net.wifi.WifiConfiguration config =
+                                            r.getWifiConfiguration();
+                                    ssid = config.SSID;
+                                    pass = config.preSharedKey;
+                                }
+                            } catch (Exception ignored) {}
+                            final String text = "Hotspot is ON — no Wi-Fi or internet needed.\n"
+                                    + "On the other phone or PC, connect to Wi-Fi network:\n"
+                                    + ssid + "\nPassword: " + pass
+                                    + "\nThen open Nova Share there and tap Search. "
+                                    + "Tap Create Hotspot again to stop it.";
+                            runOnUiThread(() -> hotspotInfo.setText(text));
+                        }
+
+                        @Override
+                        public void onFailed(int reason) {
+                            runOnUiThread(() -> hotspotInfo.setText(
+                                    "Hotspot could not start (reason " + reason + "). "
+                                    + "Turn Wi-Fi ON on this phone and try again, "
+                                    + "or turn on the phone hotspot from Settings."));
+                        }
+
+                        @Override
+                        public void onStopped() {
+                            hotspotReservation = null;
+                        }
+                    }, new android.os.Handler(android.os.Looper.getMainLooper()));
+        } catch (Exception e) {
+            hotspotInfo.setText("Hotspot could not start: " + e.getMessage()
+                    + ". Turn on the phone hotspot from Settings instead — "
+                    + "no internet is needed.");
+        }
     }
 
     private String mimeFor(String name) {
