@@ -4,6 +4,4 @@ package main
 
 import "fmt"
 
-func showMessage(title, text string) {
-	fmt.Println(title + ": " + text)
-}
+func showMessage(title, text string) { fmt.Println(title + ": " + text) }

@@ -5,16 +5,11 @@ package main
 import (
 	"bufio"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net"
-	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -352,7 +347,7 @@ func discover() []Device {
 }
 
 // ---------- sending ----------
-func sendFiles(ip string, files []*multipart.FileHeader) error {
+func sendFiles(ip string, files []string) error {
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(tcpPort)),
 		8*time.Second)
 	if err != nil {
@@ -363,12 +358,18 @@ func sendFiles(ip string, files []*multipart.FileHeader) error {
 	reader := bufio.NewReader(conn)
 	fmt.Fprintf(writer, "NOVASHARE1 %s\n", b64(deviceName))
 	writer.Flush()
-	for _, header := range files {
-		file, err := header.Open()
+	for _, path := range files {
+		file, err := os.Open(path)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(writer, "FILE %d %s\n", header.Size, b64(filepath.Base(header.Filename)))
+		info, _ := file.Stat()
+		var size int64
+		if info != nil {
+			size = info.Size()
+		}
+		name := filepath.Base(path)
+		fmt.Fprintf(writer, "FILE %d %s\n", size, b64(name))
 		buffer := make([]byte, 65536)
 		var done int64
 		for {
@@ -377,10 +378,10 @@ func sendFiles(ip string, files []*multipart.FileHeader) error {
 				writer.Write(buffer[:n])
 				done += int64(n)
 				pct := 0
-				if header.Size > 0 {
-					pct = int(done * 100 / header.Size)
+				if size > 0 {
+					pct = int(done * 100 / size)
 				}
-				setStatus("Sending to "+ip, header.Filename, "send", pct)
+				setStatus("Sending to "+ip, name, "send", pct)
 			}
 			if err == io.EOF {
 				break
@@ -393,7 +394,7 @@ func sendFiles(ip string, files []*multipart.FileHeader) error {
 		file.Close()
 		writer.Flush()
 		reader.ReadString('\n') // OK
-		setStatus("Sent "+header.Filename, header.Filename, "send", 100)
+		setStatus("Sent "+name, name, "send", 100)
 	}
 	writer.WriteString("DONE\n")
 	writer.Flush()
@@ -401,96 +402,10 @@ func sendFiles(ip string, files []*multipart.FileHeader) error {
 	return nil
 }
 
-// ---------- web UI ----------
+// ---------- app entry ----------
 func main() {
 	go startReceiver()
 	go startDiscoveryResponder()
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		io.WriteString(w, indexHTML)
-	})
-	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
-		status.mu.Lock()
-		status.IP = localIP()
-		status.Name = deviceName
-		data, _ := json.Marshal(status)
-		status.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(data)
-	})
-	mux.HandleFunc("/api/discover", func(w http.ResponseWriter, r *http.Request) {
-		devices := discover()
-		if devices == nil {
-			devices = []Device{}
-		}
-		data, _ := json.Marshal(devices)
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(data)
-	})
-	mux.HandleFunc("/api/open", func(w http.ResponseWriter, r *http.Request) {
-		name := filepath.Base(r.URL.Query().Get("name"))
-		path := filepath.Join(downloadDir(), name)
-		if runtime.GOOS == "windows" {
-			exec.Command("explorer", "/select,", path).Start()
-		} else if runtime.GOOS == "darwin" {
-			exec.Command("open", "-R", path).Start()
-		} else {
-			exec.Command("xdg-open", downloadDir()).Start()
-		}
-		io.WriteString(w, "opened")
-	})
-	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
-		r.ParseMultipartForm(64 << 20)
-		ip := r.FormValue("ip")
-		files := r.MultipartForm.File["files"]
-		if ip == "" || len(files) == 0 {
-			http.Error(w, "Choose files and a device first", 400)
-			return
-		}
-		go func() {
-			if err := sendFiles(ip, files); err != nil {
-				setStatus("Send failed: "+err.Error(), "", "send", 0)
-			}
-		}()
-		io.WriteString(w, "started")
-	})
-
-	url := fmt.Sprintf("http://localhost:%d", uiPort)
-	openUI := func() {
-		switch runtime.GOOS {
-		case "windows":
-			if err := exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start(); err != nil {
-				exec.Command("cmd", "/c", "start", "", url).Start()
-			}
-		case "darwin":
-			exec.Command("open", url).Start()
-		default:
-			exec.Command("xdg-open", url).Start()
-		}
-	}
-	// If Nova Share is already running, just open its window again
-	// instead of exiting silently (which looked like "not opening").
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", uiPort))
-	if err != nil {
-		openUI()
-		time.Sleep(500 * time.Millisecond)
-		return
-	}
-	fmt.Println("==============================================")
-	fmt.Println("  Nova Share is running")
-	fmt.Println("  Open in your browser:", url)
-	fmt.Println("  This PC:", deviceName, " IP:", localIP())
-	fmt.Println("  Keep this window open while sharing files.")
-	fmt.Println("==============================================")
-	go func() {
-		time.Sleep(600 * time.Millisecond)
-		openUI()
-	}()
-	if err := http.Serve(listener, mux); err != nil {
-		showMessage("Nova Share",
-			"Nova Share could not start: "+err.Error()+
-				"\nTry closing other copies and open it again.")
-	}
+	setStatus("Ready to receive — this PC is visible to nearby devices", "", "", 0)
+	runGUI()
 }
