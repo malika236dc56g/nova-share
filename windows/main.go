@@ -87,14 +87,31 @@ func localIP() string {
 		if ip == nil {
 			continue
 		}
-		if strings.HasPrefix(ip.String(), "192.168.") || strings.HasPrefix(ip.String(), "10.") {
-			return ip.String()
+		text := ip.String()
+		if strings.HasPrefix(text, "169.254.") || strings.HasPrefix(text, "100.") ||
+			strings.HasPrefix(text, "192.168.56.") {
+			continue // link-local, Tailscale CGNAT, VirtualBox host-only
+		}
+		if strings.HasPrefix(text, "192.168.") || strings.HasPrefix(text, "10.") ||
+			strings.HasPrefix(text, "172.") {
+			return text
 		}
 		if fallback == "" {
-			fallback = ip.String()
+			fallback = text
 		}
 	}
 	return fallback
+}
+
+func localIPs() map[string]bool {
+	set := map[string]bool{"127.0.0.1": true}
+	addrs, _ := net.InterfaceAddrs()
+	for _, addr := range addrs {
+		if ipNet, ok := addr.(*net.IPNet); ok {
+			set[ipNet.IP.String()] = true
+		}
+	}
+	return set
 }
 
 func downloadDir() string {
@@ -287,7 +304,7 @@ func discover() []Device {
 		if strings.HasPrefix(msg, "NOVASHARE_HERE") {
 			fields := strings.Fields(msg)
 			ip := remote.IP.String()
-			if seen[ip] || ip == localIP() {
+			if seen[ip] || localIPs()[ip] || unb64(fields[1]) == deviceName {
 				continue
 			}
 			seen[ip] = true
@@ -404,6 +421,22 @@ func sendFiles(ip string, files []string) error {
 
 // ---------- app entry ----------
 func main() {
+	// Single instance: if Nova Share already runs, say so instead of
+	// opening a second window with a busy receive port.
+	if probe, err := net.DialTimeout("tcp", "127.0.0.1:8899",
+		400*time.Millisecond); err == nil {
+		probe.Write([]byte("NOVASHARE_PING\n"))
+		probe.SetReadDeadline(time.Now().Add(600 * time.Millisecond))
+		buf := make([]byte, 128)
+		n, _ := probe.Read(buf)
+		probe.Close()
+		if n > 0 && strings.HasPrefix(string(buf[:n]), "NOVASHARE_HERE") {
+			showMessage("Nova Share",
+				"Nova Share is already running. Look for its window, "+
+					"or close the old copy first.")
+			return
+		}
+	}
 	go startReceiver()
 	go startDiscoveryResponder()
 	setStatus("Ready to receive — this PC is visible to nearby devices", "", "", 0)
