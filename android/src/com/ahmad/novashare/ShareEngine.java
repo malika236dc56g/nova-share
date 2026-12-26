@@ -52,6 +52,7 @@ public class ShareEngine {
 
     private final Listener listener;
     private volatile boolean receiving = false;
+    private String myDeviceName = "Android";
     private ServerSocket server;
     private Thread discoveryResponder;
     private volatile boolean responderOn = false;
@@ -94,6 +95,7 @@ public class ShareEngine {
 
     // ---------------- Receiving ----------------
     public void startReceiving(String deviceName, FileSink sink) {
+        myDeviceName = deviceName;
         if (receiving) return;
         receiving = true;
         startDiscoveryResponder(deviceName);
@@ -124,6 +126,13 @@ public class ShareEngine {
             InputStream in = new BufferedInputStream(socket.getInputStream(), 65536);
             OutputStream out = socket.getOutputStream();
             String hello = readLine(in);
+            if (hello != null && hello.equals("NOVASHARE_PING")) {
+                out.write(("NOVASHARE_HERE " + b64(myDeviceName) + " Android\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                socket.close();
+                return;
+            }
             if (hello == null || !hello.startsWith("NOVASHARE1")) { socket.close(); return; }
             String sender = unb64(hello.split(" ")[1]);
             listener.onEvent("Connected: " + sender);
@@ -204,9 +213,12 @@ public class ShareEngine {
 
     public void discover() {
         new Thread(() -> {
+            java.util.Set<String> found = java.util.Collections.synchronizedSet(
+                    new java.util.HashSet<>());
+            // 1) UDP broadcast, repeated (some routers drop the first packet)
             try (DatagramSocket socket = new DatagramSocket()) {
                 socket.setBroadcast(true);
-                socket.setSoTimeout(400);
+                socket.setSoTimeout(350);
                 byte[] data = "NOVASHARE_DISCOVER".getBytes(StandardCharsets.UTF_8);
                 List<InetAddress> targets = new ArrayList<>();
                 targets.add(InetAddress.getByName("255.255.255.255"));
@@ -216,15 +228,18 @@ public class ShareEngine {
                         if (ia.getBroadcast() != null) targets.add(ia.getBroadcast());
                     }
                 }
-                for (InetAddress target : targets) {
-                    try {
-                        socket.send(new DatagramPacket(data, data.length, target, UDP_PORT));
-                    } catch (Exception ignored) {}
-                }
-                long end = System.currentTimeMillis() + 3500;
+                long end = System.currentTimeMillis() + 3000;
+                long nextSend = 0;
                 byte[] buf = new byte[512];
-                java.util.Set<String> seen = new java.util.HashSet<>();
                 while (System.currentTimeMillis() < end) {
+                    if (System.currentTimeMillis() >= nextSend) {
+                        for (InetAddress target : targets) {
+                            try {
+                                socket.send(new DatagramPacket(data, data.length, target, UDP_PORT));
+                            } catch (Exception ignored) {}
+                        }
+                        nextSend = System.currentTimeMillis() + 700;
+                    }
                     try {
                         DatagramPacket packet = new DatagramPacket(buf, buf.length);
                         socket.receive(packet);
@@ -233,7 +248,7 @@ public class ShareEngine {
                         if (msg.startsWith("NOVASHARE_HERE")) {
                             String[] parts = msg.split(" ");
                             String ip = packet.getAddress().getHostAddress();
-                            if (seen.add(ip)) {
+                            if (found.add(ip)) {
                                 listener.onDevice(unb64(parts[1]), ip,
                                         parts.length > 3 ? parts[3] : "Device");
                             }
@@ -241,10 +256,52 @@ public class ShareEngine {
                     } catch (java.net.SocketTimeoutException ignored) {
                     }
                 }
-                listener.onEvent("Search finished");
-            } catch (Exception e) {
-                listener.onEvent("Search failed: " + e.getMessage());
+            } catch (Exception ignored) {
             }
+            // 2) Fallback: scan the local subnet for Nova Share receivers.
+            //    This works even when the router blocks broadcast packets.
+            String myIp = localIp();
+            if (myIp != null && myIp.contains(".")) {
+                String prefix = myIp.substring(0, myIp.lastIndexOf('.') + 1);
+                java.util.concurrent.ExecutorService pool =
+                        java.util.concurrent.Executors.newFixedThreadPool(48);
+                java.util.concurrent.CountDownLatch latch =
+                        new java.util.concurrent.CountDownLatch(254);
+                for (int i = 1; i <= 254; i++) {
+                    final String ip = prefix + i;
+                    pool.execute(() -> {
+                        try {
+                            if (!ip.equals(myIp) && !found.contains(ip)) {
+                                try (Socket probe = new Socket()) {
+                                    probe.connect(new java.net.InetSocketAddress(ip, TCP_PORT), 350);
+                                    probe.setSoTimeout(600);
+                                    OutputStream out = probe.getOutputStream();
+                                    out.write("NOVASHARE_PING\n".getBytes(StandardCharsets.UTF_8));
+                                    out.flush();
+                                    String reply = readLine(
+                                            new BufferedInputStream(probe.getInputStream()));
+                                    if (reply != null && reply.startsWith("NOVASHARE_HERE")) {
+                                        String[] parts = reply.split(" ");
+                                        if (found.add(ip)) {
+                                            listener.onDevice(unb64(parts[1]), ip,
+                                                    parts.length > 2 ? parts[2] : "Device");
+                                        }
+                                    }
+                                } catch (Exception ignored) {}
+                            }
+                        } finally {
+                            latch.countDown();
+                        }
+                    });
+                }
+                try { latch.await(6, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (Exception ignored) {}
+                pool.shutdownNow();
+            }
+            listener.onEvent(found.isEmpty()
+                    ? "No device found — open Nova Share on the other device, "
+                            + "keep both on the same Wi-Fi/hotspot, then search again"
+                    : "Search finished");
         }).start();
     }
 

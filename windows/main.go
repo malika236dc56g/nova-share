@@ -129,6 +129,10 @@ func handleIncoming(conn net.Conn) {
 	defer conn.Close()
 	reader := bufio.NewReaderSize(conn, 65536)
 	hello, err := reader.ReadString('\n')
+	if err == nil && strings.TrimSpace(hello) == "NOVASHARE_PING" {
+		fmt.Fprintf(conn, "NOVASHARE_HERE %s Windows\n", b64(deviceName))
+		return
+	}
 	if err != nil || !strings.HasPrefix(hello, "NOVASHARE1") {
 		return
 	}
@@ -261,10 +265,19 @@ func discover() []Device {
 			targets = append(targets, broadcast.String())
 		}
 	}
-	for _, target := range targets {
-		conn.WriteToUDP([]byte("NOVASHARE_DISCOVER"),
-			&net.UDPAddr{IP: net.ParseIP(target), Port: udpPort})
+	sendDiscover := func() {
+		for _, target := range targets {
+			conn.WriteToUDP([]byte("NOVASHARE_DISCOVER"),
+				&net.UDPAddr{IP: net.ParseIP(target), Port: udpPort})
+		}
 	}
+	sendDiscover()
+	go func() {
+		for i := 0; i < 3; i++ {
+			time.Sleep(700 * time.Millisecond)
+			sendDiscover()
+		}
+	}()
 	devices := []Device{}
 	seen := map[string]bool{}
 	buffer := make([]byte, 512)
@@ -289,6 +302,51 @@ func discover() []Device {
 			}
 			devices = append(devices, Device{Name: unb64(fields[1]), IP: ip, Platform: platform})
 		}
+	}
+	// Fallback: scan the local subnet (works when broadcast is blocked).
+	myIP := localIP()
+	if idx := strings.LastIndex(myIP, "."); idx > 0 {
+		prefix := myIP[:idx+1]
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 48)
+		for i := 1; i <= 254; i++ {
+			ip := prefix + strconv.Itoa(i)
+			if ip == myIP || seen[ip] {
+				continue
+			}
+			wg.Add(1)
+			go func(ip string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				probe, err := net.DialTimeout("tcp",
+					net.JoinHostPort(ip, strconv.Itoa(tcpPort)), 350*time.Millisecond)
+				if err != nil {
+					return
+				}
+				defer probe.Close()
+				probe.SetDeadline(time.Now().Add(700 * time.Millisecond))
+				probe.Write([]byte("NOVASHARE_PING\n"))
+				reply, err := bufio.NewReader(probe).ReadString('\n')
+				if err != nil || !strings.HasPrefix(reply, "NOVASHARE_HERE") {
+					return
+				}
+				fields := strings.Fields(reply)
+				mu.Lock()
+				if !seen[ip] {
+					seen[ip] = true
+					platform := "Device"
+					if len(fields) > 2 {
+						platform = fields[2]
+					}
+					devices = append(devices, Device{
+						Name: unb64(fields[1]), IP: ip, Platform: platform})
+				}
+				mu.Unlock()
+			}(ip)
+		}
+		wg.Wait()
 	}
 	return devices
 }
@@ -370,6 +428,18 @@ func main() {
 		data, _ := json.Marshal(devices)
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(data)
+	})
+	mux.HandleFunc("/api/open", func(w http.ResponseWriter, r *http.Request) {
+		name := filepath.Base(r.URL.Query().Get("name"))
+		path := filepath.Join(downloadDir(), name)
+		if runtime.GOOS == "windows" {
+			exec.Command("explorer", "/select,", path).Start()
+		} else if runtime.GOOS == "darwin" {
+			exec.Command("open", "-R", path).Start()
+		} else {
+			exec.Command("xdg-open", downloadDir()).Start()
+		}
+		io.WriteString(w, "opened")
 	})
 	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		r.ParseMultipartForm(64 << 20)

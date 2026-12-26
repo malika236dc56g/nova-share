@@ -47,6 +47,9 @@ public class MainActivity extends Activity implements ShareEngine.Listener {
     private TextView progressLabel;
     private final List<Uri> selectedFiles = new ArrayList<>();
     private long transferStart = 0;
+    private Uri lastReceivedUri;
+    private final java.util.Map<String, String> receivedUris =
+            new java.util.HashMap<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -56,6 +59,23 @@ public class MainActivity extends Activity implements ShareEngine.Listener {
         engine = new ShareEngine(this);
         buildUi();
         showHome();
+        // Always visible to nearby devices, not only on the Receive screen.
+        try {
+            android.net.wifi.WifiManager wifi =
+                    (android.net.wifi.WifiManager) getApplicationContext()
+                            .getSystemService(WIFI_SERVICE);
+            if (wifi != null) {
+                android.net.wifi.WifiManager.MulticastLock lock =
+                        wifi.createMulticastLock("novashare");
+                lock.setReferenceCounted(true);
+                lock.acquire();
+            }
+        } catch (Exception ignored) {}
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(new String[]{
+                    "android.permission.NEARBY_WIFI_DEVICES"}, 9);
+        }
+        engine.startReceiving(deviceName, this::openReceivedFile);
     }
 
     // ---------------- UI helpers ----------------
@@ -273,7 +293,7 @@ public class MainActivity extends Activity implements ShareEngine.Listener {
         // ---------- Receive ----------
         ScrollView receiveScroll = new ScrollView(this);
         receiveLayout = screen();
-        receiveLayout.addView(backButton(v -> { engine.stopReceiving(); showHome(); }));
+        receiveLayout.addView(backButton(v -> showHome()));
         receiveLayout.addView(label("Receive", 32, Color.parseColor("#1B1440"), true));
         TextView receiveRadar = label("◎", 110, Color.parseColor("#4A3AFF"), true);
         receiveRadar.setGravity(Gravity.CENTER);
@@ -293,7 +313,12 @@ public class MainActivity extends Activity implements ShareEngine.Listener {
         receivedList = new LinearLayout(this);
         receivedList.setOrientation(LinearLayout.VERTICAL);
         receiveLayout.addView(receivedList);
-        TextView saveNote = label("Received files are saved in Downloads/NovaShare",
+        Button openFolder = pillButton("Open Downloads Folder",
+                new int[]{Color.parseColor("#4A3AFF"), Color.parseColor("#2EA6FF")});
+        openFolder.setOnClickListener(v -> openDownloadsFolder());
+        receiveLayout.addView(openFolder);
+        TextView saveNote = label("Tap a received file to open it. "
+                + "Files are saved in Downloads/NovaShare",
                 12.5f, Color.parseColor("#7A7396"), false);
         saveNote.setGravity(Gravity.CENTER);
         saveNote.setPadding(dp(14), dp(16), dp(14), 0);
@@ -491,7 +516,13 @@ public class MainActivity extends Activity implements ShareEngine.Listener {
         }
         for (String line : recent.split("\n")) {
             String[] parts = line.split("\\|", 2);
-            if (parts.length == 2) recentList.addView(fileRow(parts[0], parts[1], true));
+            if (parts.length == 2) {
+                View row = fileRow(parts[0], parts[1], true);
+                String uriText = getSharedPreferences("novashare", MODE_PRIVATE)
+                        .getString("uri_" + parts[0], null);
+                row.setOnClickListener(v -> openFile(parts[0], uriText));
+                recentList.addView(row);
+            }
         }
     }
 
@@ -543,12 +574,72 @@ public class MainActivity extends Activity implements ShareEngine.Listener {
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
             if (uri != null) {
                 OutputStream out = getContentResolver().openOutputStream(uri);
-                if (out != null) return out;
+                if (out != null) {
+                    lastReceivedUri = uri;
+                    receivedUris.put(name, uri.toString());
+                    return out;
+                }
             }
         }
         File dir = new File(getExternalFilesDir(null), "NovaShare");
         if (!dir.exists()) dir.mkdirs();
         return new FileOutputStream(new File(dir, name));
+    }
+
+    private String mimeFor(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".zip")) return "application/zip";
+        if (lower.endsWith(".txt")) return "text/plain";
+        String mime = android.webkit.MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(lower.contains(".")
+                        ? lower.substring(lower.lastIndexOf('.') + 1) : "");
+        return mime != null ? mime : "*/*";
+    }
+
+    private void openFile(String name, String uriText) {
+        if (uriText == null) {
+            Toast.makeText(this, "Saved in Downloads/NovaShare/" + name,
+                    Toast.LENGTH_LONG).show();
+            openDownloadsFolder();
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(Uri.parse(uriText), mimeFor(name));
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(this, "No app can open this file. "
+                    + "It is saved in Downloads/NovaShare/" + name,
+                    Toast.LENGTH_LONG).show();
+            openDownloadsFolder();
+        }
+    }
+
+    private void openDownloadsFolder() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    "vnd.android.document/directory");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(android.app.DownloadManager
+                        .ACTION_VIEW_DOWNLOADS));
+            } catch (Exception ignored) {
+                Toast.makeText(this, "Open your File Manager > Downloads > NovaShare",
+                        Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     // ---------------- Engine callbacks ----------------
@@ -599,8 +690,16 @@ public class MainActivity extends Activity implements ShareEngine.Listener {
         ui.post(() -> {
             transferStart = System.currentTimeMillis();
             if (receiving) {
-                receivedList.addView(fileRow(fileName, "Received", true));
-                addRecent(fileName, "Received");
+                View row = fileRow(fileName,
+                        "Downloads/NovaShare/" + fileName + "  •  tap to open", true);
+                String uriText = receivedUris.get(fileName);
+                row.setOnClickListener(v -> openFile(fileName, uriText));
+                receivedList.addView(row);
+                addRecent(fileName, "Received • Downloads/NovaShare");
+                if (uriText != null) {
+                    getSharedPreferences("novashare", MODE_PRIVATE).edit()
+                            .putString("uri_" + fileName, uriText).apply();
+                }
             } else {
                 progressLabel.setText("✓  " + fileName + " sent");
                 addRecent(fileName, "Sent");

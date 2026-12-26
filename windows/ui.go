@@ -116,8 +116,8 @@ async function poll(){
   document.getElementById('me').textContent='This PC is visible as '+s.name+' • IP: '+s.ip;
   document.getElementById('received').innerHTML=(s.received||[]).map(f=>{
    const ext=(f.split('.').pop()||'FILE').toUpperCase().slice(0,4);
-   return '<div class="transfer"><div class="chip" style="background:'+chipColor(f)+'">'+ext+'</div>'+
-    '<div class="grow"><b>'+f+'</b><small>Received</small></div><div class="tick">✓</div></div>';
+   return '<div class="transfer" style="cursor:pointer" title="Open in file manager" onclick="fetch(\'/api/open?name=\'+encodeURIComponent(\''+f+'\'))"><div class="chip" style="background:'+chipColor(f)+'">'+ext+'</div>'+
+    '<div class="grow"><b>'+f+'</b><small>Received • Downloads/NovaShare • click to open</small></div><div class="tick">✓</div></div>';
   }).join('')||'<p style="color:#7A7396">No transfers yet</p>';
  }catch(e){}
  setTimeout(poll,700);
